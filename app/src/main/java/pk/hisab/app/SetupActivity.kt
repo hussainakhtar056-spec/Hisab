@@ -77,10 +77,18 @@ class SetupActivity : Activity() {
         root.addView(label("اردو آواز", 19f))
         root.addView(label("اگر حساب اردو میں نہیں بولتا تو یہاں سے اردو آواز ڈاؤن لوڈ کریں۔", 15f))
         root.addView(button("اردو آواز ڈاؤن لوڈ کریں") {
-            try {
-                startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
-            } catch (e: Exception) {
-                try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) } catch (x: Exception) { }
+            val google = MainActivity.GOOGLE_TTS
+            val hasGoogle = try { packageManager.getPackageInfo(google, 0); true } catch (e: Exception) { false }
+            val attempts = if (hasGoogle) listOf(
+                Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).setPackage(google),
+                Intent("com.android.settings.TTS_SETTINGS")
+            ) else listOf(
+                // Google's voice app is missing: open it in the Play Store
+                Intent(Intent.ACTION_VIEW, android.net.Uri.parse("market://details?id=$google")),
+                Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://play.google.com/store/apps/details?id=$google"))
+            )
+            for (i in attempts) {
+                try { startActivity(i); break } catch (e: Exception) { }
             }
         })
 

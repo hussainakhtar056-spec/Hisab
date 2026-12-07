@@ -182,7 +182,17 @@ class MainActivity : Activity() {
         if (SpeechRecognizer.isRecognitionAvailable(this)) {
             recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(listener) }
         }
-        tts = TextToSpeech(this) { st -> onTtsInit(st) }
+        // Use Google's voice even when the phone maker's engine (e.g. Xiaomi) is the default, because it has Urdu
+        tts = if (hasGoogleTts()) TextToSpeech(this, { st -> onTtsInit(st) }, GOOGLE_TTS)
+              else TextToSpeech(this) { st -> onTtsInit(st) }
+    }
+
+    private fun hasGoogleTts(): Boolean = try {
+        packageManager.getPackageInfo(GOOGLE_TTS, 0); true
+    } catch (e: Exception) { false }
+
+    companion object {
+        const val GOOGLE_TTS = "com.google.android.tts"
     }
 
     private fun onTtsInit(st: Int) {
@@ -198,7 +208,7 @@ class MainActivity : Activity() {
         var r = t.setLanguage(Locale("ur", "PK"))
         if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) r = t.setLanguage(Locale("ur"))
         if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-            status.text = "اس فون میں اردو آواز موجود نہیں۔ ترتیبات میں جا کر اردو آواز ڈاؤن لوڈ کریں۔"
+            status.text = "اس فون میں اردو آواز موجود نہیں۔ نیچے ترتیبات کو دبا کر رکھیں، پھر \"اردو آواز ڈاؤن لوڈ کریں\" دبائیں اور اردو (پاکستان) ڈاؤن لوڈ کریں۔ اس کے بعد حساب دوبارہ کھولیں۔"
             return
         }
         t.setSpeechRate(0.92f)
