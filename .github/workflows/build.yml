@@ -1,0 +1,60 @@
+name: Build Hisab APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Unlock the signing key
+        env:
+          HISAB_SIGNING_PASSWORD: ${{ secrets.HISAB_SIGNING_PASSWORD }}
+        run: |
+          if [ -n "$HISAB_SIGNING_PASSWORD" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+              -in app/hisab-release.jks.enc -out app/hisab-release.jks -pass env:HISAB_SIGNING_PASSWORD
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+            echo "Signed with the Hisab key"
+          else
+            echo "SIGNED=false" >> "$GITHUB_ENV"
+            echo "::warning::The HISAB_SIGNING_PASSWORD secret is missing, so this is a TEST build with a temporary key. Do not install it on Ashfaq's phone for real use."
+          fi
+
+      - name: Build the APK
+        env:
+          HISAB_SIGNING_PASSWORD: ${{ secrets.HISAB_SIGNING_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Name the APK
+        run: cp app/build/outputs/apk/release/app-release.apk Hisab.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hisab-apk
+          path: Hisab.apk
+
+      - name: Publish to Releases (easy download on the phone)
+        if: env.SIGNED == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Hisab 1.0.${{ github.run_number }}
+          body: Install Hisab.apk on Ashfaq's phone. It updates the old app and keeps all records.
+          files: Hisab.apk
