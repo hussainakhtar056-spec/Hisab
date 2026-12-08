@@ -228,7 +228,8 @@ class MainActivity : Activity() {
             recognizer = null
             recService = "none"
         }
-        if (recognizer == null && hasPopupRecognizer()) popupMode = true
+        // Google's own listening window is the most reliable for Urdu on phones like Xiaomi: use it first
+        if (googlePopupAvailable() || (recognizer == null && hasPopupRecognizer())) popupMode = true
         showDebug()
         // Use Google's voice even when the phone maker's engine (e.g. Xiaomi) is the default, because it has Urdu
         tts = if (hasGoogleTts()) TextToSpeech(this, { st -> onTtsInit(st) }, GOOGLE_TTS)
@@ -367,6 +368,13 @@ class MainActivity : Activity() {
         packageManager.queryIntentActivities(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH), 0).isNotEmpty()
     } catch (e: Exception) { false }
 
+    /** True when the Google app itself can show its listening window (no app chooser for a blind user). */
+    private fun googlePopupAvailable(): Boolean = try {
+        packageManager.queryIntentActivities(
+            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).setPackage(GOOGLE_APP), 0
+        ).isNotEmpty()
+    } catch (e: Exception) { false }
+
     /** He spoke twice and the recogniser understood nothing: usually this phone's recogniser has no Urdu. */
     private fun onNotUnderstood() {
         if (recService != GOOGLE_APP && !popupMode && hasPopupRecognizer()) {
@@ -381,7 +389,7 @@ class MainActivity : Activity() {
     }
 
     private fun showDebug() {
-        val mode = if (popupMode) "popup" else "bg"
+        val mode = if (popupMode) (if (googlePopupAvailable()) "google popup" else "popup") else "bg"
         debug.text = "mic: $recService ($mode) | all: $allServices | err: $lastError | not understood: $noMatchTotal"
     }
 
@@ -397,6 +405,7 @@ class MainActivity : Activity() {
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "بولیں")
+            if (popupMode && googlePopupAvailable()) setPackage(GOOGLE_APP)
         }
 
     private fun stopListening() {
