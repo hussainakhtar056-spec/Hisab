@@ -25,9 +25,13 @@ class CloudEar(private val apiKey: String) {
     }
 
     @Volatile private var active = false
+    @Volatile private var doneText: String? = null
+    @Volatile private var checking = false
 
     fun start(listener: Listener) {
         active = true
+        doneText = null
+        checking = false
         Thread { record(listener) }.start()
     }
 
@@ -61,9 +65,10 @@ class CloudEar(private val apiKey: String) {
         var waitedMs = 0
         var speechMs = 0
         var quietMs = 0
+        var checkedBytes = 0
         try {
             rec.startRecording()
-            while (active) {
+            while (active && doneText == null) {
                 val n = rec.read(buf, 0, frame)
                 if (n <= 0) continue
                 var sum = 0.0
@@ -96,8 +101,24 @@ class CloudEar(private val apiKey: String) {
                     writeShorts(pcm, chunk)
                     speechMs += 20
                     quietMs = if (rms < threshold * 0.7) quietMs + 20 else 0
-                    // he speaks softly and pauses mid-sentence: wait 2.5 s of quiet before deciding he has finished
-                    if (quietMs >= 2_500 || speechMs >= 40_000) break
+                    // At each pause, check in the background whether his last word was "bas" (= I have finished).
+                    // Recording carries on meanwhile, so nothing he says after the pause is lost.
+                    if (quietMs >= 1_200 && !checking && pcm.size() > checkedBytes + 16_000) {
+                        checkedBytes = pcm.size()
+                        val snapshot = pcm.toByteArray()
+                        checking = true
+                        Thread {
+                            try {
+                                val t = transcribe(wav(snapshot, rate))
+                                if (endsWithBas(t)) doneText = stripBas(t)
+                            } catch (e: Exception) {
+                            } finally {
+                                checking = false
+                            }
+                        }.start()
+                    }
+                    // if he forgets to say "bas", answer after a long silence anyway
+                    if (quietMs >= FINAL_QUIET_MS || speechMs >= 60_000) break
                 }
             }
         } catch (e: Exception) {
@@ -111,8 +132,10 @@ class CloudEar(private val apiKey: String) {
         if (!active) return // cancelled while listening
         active = false
         if (heardNothing) { l.onSilence(); return }
+        val said = doneText
+        if (said != null) { l.onText(said); return }
         try {
-            l.onText(transcribe(wav(pcm.toByteArray(), rate)))
+            l.onText(stripBas(transcribe(wav(pcm.toByteArray(), rate))))
         } catch (e: Exception) {
             l.onError(e.message ?: "error")
         }
@@ -181,5 +204,16 @@ class CloudEar(private val apiKey: String) {
 
     companion object {
         @Volatile private var workingModel: String? = null
+        const val FINAL_QUIET_MS = 6_000
+
+        private val BAS_AT_END = Regex("(^|\\s)(بس|bas|Bas|BAS|बस)[\\s۔.!،,?؟]*$")
+
+        fun endsWithBas(t: String): Boolean = BAS_AT_END.containsMatchIn(t.trim())
+
+        fun stripBas(t: String): String {
+            var out = t.trim()
+            while (BAS_AT_END.containsMatchIn(out)) out = out.replace(BAS_AT_END, "").trim()
+            return out
+        }
     }
 }
