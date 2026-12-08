@@ -66,6 +66,9 @@ class MainActivity : Activity() {
     private var lastError = 0
     private var errorStreak = 0
     private var popupMode = false
+    private var spokeThisTurn = false
+    private var notUnderstood = 0
+    private var noMatchTotal = 0
     private val watchdog = Runnable { onListenTimeout() }
 
     // ---------------- lifecycle ----------------
@@ -239,6 +242,7 @@ class MainActivity : Activity() {
     companion object {
         const val GOOGLE_TTS = "com.google.android.tts"
         const val REQ_SPEECH = 7
+        const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
     }
 
     private fun onTtsInit(st: Int) {
@@ -354,7 +358,7 @@ class MainActivity : Activity() {
                 .map { ComponentName(it.packageName, it.name) }
         } catch (e: Exception) { emptyList() }
         allServices = found.joinToString(",") { it.packageName.substringAfterLast('.') }
-        return found.firstOrNull { it.packageName == "com.google.android.googlequicksearchbox" }
+        return found.firstOrNull { it.packageName == GOOGLE_APP }
             ?: found.firstOrNull { it.packageName == GOOGLE_TTS }
             ?: found.firstOrNull()
     }
@@ -363,9 +367,22 @@ class MainActivity : Activity() {
         packageManager.queryIntentActivities(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH), 0).isNotEmpty()
     } catch (e: Exception) { false }
 
+    /** He spoke twice and the recogniser understood nothing: usually this phone's recogniser has no Urdu. */
+    private fun onNotUnderstood() {
+        if (recService != GOOGLE_APP && !popupMode && hasPopupRecognizer()) {
+            popupMode = true
+            showDebug()
+            listen()
+        } else if (recService != GOOGLE_APP) {
+            speak("آپ کی آواز آ رہی ہے، لیکن یہ فون اردو نہیں سمجھ پا رہا۔ گوگل ایپ انسٹال کریں، پھر حساب دوبارہ کھولیں۔", null)
+        } else {
+            speak("معاف کیجیے، سمجھ نہیں آیا۔ ذرا آہستہ اور صاف بولیں۔") { listen() }
+        }
+    }
+
     private fun showDebug() {
         val mode = if (popupMode) "popup" else "bg"
-        debug.text = "mic: $recService ($mode) | all: $allServices | err: $lastError"
+        debug.text = "mic: $recService ($mode) | all: $allServices | err: $lastError | not understood: $noMatchTotal"
     }
 
     private fun recognizeIntent(): Intent =
@@ -396,8 +413,9 @@ class MainActivity : Activity() {
     }
 
     private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onReadyForSpeech(params: Bundle?) { spokeThisTurn = false }
         override fun onBeginningOfSpeech() { // he started talking: give him time to finish
+            spokeThisTurn = true
             if (listening && !popupMode) { ui.removeCallbacks(watchdog); ui.postDelayed(watchdog, 30_000) }
         }
         override fun onRmsChanged(rmsdB: Float) {}
@@ -413,7 +431,13 @@ class MainActivity : Activity() {
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                     errorStreak = 0
-                    onNothingHeard()
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH && spokeThisTurn) {
+                        // it heard him talk but could not turn it into words
+                        noMatchTotal++
+                        notUnderstood++
+                        showDebug()
+                        if (notUnderstood >= 2) { notUnderstood = 0; onNotUnderstood() } else listen()
+                    } else onNothingHeard()
                 }
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
                     netErrors++
