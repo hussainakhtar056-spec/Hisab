@@ -69,6 +69,9 @@ class MainActivity : Activity() {
     private var spokeThisTurn = false
     private var notUnderstood = 0
     private var noMatchTotal = 0
+    private var cloudEar: CloudEar? = null
+    private var cloudMode = false
+    private var cloudNote = ""
     private val watchdog = Runnable { onListenTimeout() }
 
     // ---------------- lifecycle ----------------
@@ -230,6 +233,9 @@ class MainActivity : Activity() {
         }
         // Google's own listening window is the most reliable for Urdu on phones like Xiaomi: use it first
         if (googlePopupAvailable() || (recognizer == null && hasPopupRecognizer())) popupMode = true
+        // An ElevenLabs key means Hisab records and understands Urdu itself, with no Google needed
+        val eleven = Prefs.elevenKey(this)
+        if (eleven.isNotBlank()) { cloudEar = CloudEar(eleven); cloudMode = true; popupMode = false }
         showDebug()
         // Use Google's voice even when the phone maker's engine (e.g. Xiaomi) is the default, because it has Urdu
         tts = if (hasGoogleTts()) TextToSpeech(this, { st -> onTtsInit(st) }, GOOGLE_TTS)
@@ -270,7 +276,7 @@ class MainActivity : Activity() {
             override fun onError(utteranceId: String?) { ui.post { onSpeechDone() } }
         })
         ttsReady = true
-        if (recognizer == null && !popupMode) {
+        if (recognizer == null && !popupMode && !cloudMode) {
             speak("اس فون پر آواز سننے کی سہولت نہیں ملی۔ گوگل ایپ انسٹال کریں۔", null)
             return
         }
@@ -298,6 +304,7 @@ class MainActivity : Activity() {
 
     private fun listen() {
         if (ending || speaking || busy || listening) return
+        if (cloudMode) { listenWithCloud(); return }
         if (popupMode) { listenWithPopup(); return }
         val rec = recognizer ?: return
         listening = true
@@ -311,6 +318,61 @@ class MainActivity : Activity() {
             ui.removeCallbacks(watchdog)
             onRecognizerProblem(-2)
         }
+    }
+
+    private val versionText: String by lazy {
+        try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" }
+    }
+
+    private val popupApps: String by lazy {
+        try {
+            packageManager.queryIntentActivities(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH), 0)
+                .joinToString(",") { it.activityInfo.packageName.substringAfterLast('.') }.ifEmpty { "none" }
+        } catch (e: Exception) { "?" }
+    }
+
+    /** Hisab records the sentence itself and ElevenLabs turns it into Urdu text. */
+    private fun listenWithCloud() {
+        val ear = cloudEar ?: return
+        listening = true
+        status.text = "سن رہا ہوں..."
+        try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120) } catch (e: Exception) { }
+        ear.start(object : CloudEar.Listener {
+            override fun onSpeechStarted() {
+                ui.post { if (listening) status.text = "سن رہا ہوں... 🎙" }
+            }
+            override fun onSilence() {
+                ui.post {
+                    if (!listening) return@post
+                    listening = false
+                    onNothingHeard()
+                }
+            }
+            override fun onText(text: String) {
+                ui.post {
+                    if (!listening) return@post
+                    listening = false
+                    errorStreak = 0
+                    if (text.isBlank()) onNothingHeard() else heard(listOf(text))
+                }
+            }
+            override fun onError(message: String) {
+                ui.post {
+                    if (!listening) return@post
+                    listening = false
+                    cloudNote = "| eleven: " + message.take(60)
+                    errorStreak++
+                    showDebug()
+                    when {
+                        message.startsWith("ElevenLabs key") ->
+                            speak("ElevenLabs کی چابی درست نہیں ہے۔ گھر والوں سے ترتیبات ٹھیک کروائیں۔", null)
+                        errorStreak >= 3 ->
+                            speak("آواز سمجھنے میں مسئلہ ہو رہا ہے۔ انٹرنیٹ دیکھیں، پھر سکرین کو چھو کر دوبارہ بولیں۔", null)
+                        else -> ui.postDelayed({ listen() }, 1000)
+                    }
+                }
+            }
+        })
     }
 
     /** Google's own listening window, used when the background recogniser doesn't work on this phone. */
@@ -390,7 +452,8 @@ class MainActivity : Activity() {
 
     private fun showDebug() {
         val mode = if (popupMode) (if (googlePopupAvailable()) "google popup" else "popup") else "bg"
-        debug.text = "mic: $recService ($mode) | all: $allServices | err: $lastError | not understood: $noMatchTotal"
+        val shown = if (cloudMode) "elevenlabs" else "$recService ($mode)"
+        debug.text = "v$versionText | mic: $shown | all: $allServices | popup: $popupApps | err: $lastError | not understood: $noMatchTotal $cloudNote"
     }
 
     private fun recognizeIntent(): Intent =
@@ -412,7 +475,9 @@ class MainActivity : Activity() {
         ui.removeCallbacks(watchdog)
         if (listening) {
             listening = false
-            if (popupMode) {
+            if (cloudMode) {
+                cloudEar?.stop()
+            } else if (popupMode) {
                 try { finishActivity(REQ_SPEECH) } catch (e: Exception) { }
                 keepAlive = false
             } else {
@@ -448,13 +513,8 @@ class MainActivity : Activity() {
                         if (notUnderstood >= 2) { notUnderstood = 0; onNotUnderstood() } else listen()
                     } else onNothingHeard()
                 }
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
-                    netErrors++
-                    lastError = error
-                    showDebug()
-                    if (netErrors >= 3) speak("انٹرنیٹ نہیں مل رہا۔ انٹرنیٹ آنے پر سکرین کو چھو کر دوبارہ بولیں۔", null)
-                    else ui.postDelayed({ listen() }, 1500)
-                }
+                // on some phones this recogniser always reports a network error for Urdu: try the next way of listening
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> onRecognizerProblem(error)
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     lastError = error
                     showDebug()

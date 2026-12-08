@@ -63,12 +63,25 @@ class SetupActivity : Activity() {
         }
         root.addView(nameBox)
 
+        root.addView(label("ElevenLabs کی چابی (اختیاری)"))
+        root.addView(label("اگر حساب گوگل کے ذریعے آواز نہ سن سکے تو یہ چابی ڈالیں۔ پھر حساب خود ریکارڈ کر کے ElevenLabs سے اردو سمجھے گا۔", 14f))
+        val elevenBox = EditText(this).apply {
+            setText(Prefs.elevenKey(this@SetupActivity))
+            hint = "sk_..."
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            textDirection = View.TEXT_DIRECTION_LTR
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            isSingleLine = true
+        }
+        root.addView(elevenBox)
+
         root.addView(button("محفوظ کریں اور شروع کریں") {
             val key = keyBox.text.toString().trim()
             if (!key.startsWith("sk-")) {
                 Toast.makeText(this, "درست چابی لکھیں، یہ sk- سے شروع ہوتی ہے۔", Toast.LENGTH_LONG).show()
             } else {
-                Prefs.save(this, key, nameBox.text.toString())
+                Prefs.save(this, key, nameBox.text.toString(), elevenBox.text.toString())
                 startActivity(Intent(this, MainActivity::class.java))
                 finish()
             }
