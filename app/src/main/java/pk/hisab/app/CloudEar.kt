@@ -88,7 +88,7 @@ class CloudEar(private val apiKey: String) {
                         l.onSpeechStarted()
                         for (f in preRoll) writeShorts(pcm, f)
                         preRoll.clear()
-                    } else if (waitedMs > 8_000) {
+                    } else if (waitedMs > 10_000) {
                         heardNothing = true
                         break
                     }
@@ -96,8 +96,8 @@ class CloudEar(private val apiKey: String) {
                     writeShorts(pcm, chunk)
                     speechMs += 20
                     quietMs = if (rms < threshold * 0.7) quietMs + 20 else 0
-                    // he speaks softly and pauses: wait 1.6 s of quiet before deciding he has finished
-                    if (quietMs >= 1_600 || speechMs >= 25_000) break
+                    // he speaks softly and pauses mid-sentence: wait 2.5 s of quiet before deciding he has finished
+                    if (quietMs >= 2_500 || speechMs >= 40_000) break
                 }
             }
         } catch (e: Exception) {
