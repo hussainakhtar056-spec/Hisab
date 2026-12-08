@@ -22,7 +22,9 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONArray
@@ -72,6 +74,10 @@ class MainActivity : Activity() {
     private var cloudEar: CloudEar? = null
     private var cloudMode = false
     private var cloudNote = ""
+    // typing: family can also write entries and questions
+    private lateinit var typeBox: EditText
+    private lateinit var confirmRow: LinearLayout
+    private var lastInputTyped = false
     private val watchdog = Runnable { onListenTimeout() }
 
     // ---------------- lifecycle ----------------
@@ -194,6 +200,49 @@ class MainActivity : Activity() {
         root.addView(title, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(debug, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        // yes / no buttons, shown only while a change is waiting for confirmation
+        confirmRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        for ((label, reply) in listOf("ہاں ✓" to "ہاں", "نہیں ✗" to "نہیں")) {
+            confirmRow.addView(Button(this).apply {
+                text = label
+                textSize = 20f
+                setOnClickListener { sendTyped(reply) }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        root.addView(confirmRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        // write instead of speaking
+        val typeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        typeBox = EditText(this).apply {
+            hint = "یہاں لکھیں، مثلاً: احمد کے پاس دو بکریاں چالیس ہزار میں لیں"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#7FA08C"))
+            maxLines = 3
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) { // typing: stop the voice and the microphone
+                    lastInputTyped = true
+                    afterSpeak = null
+                    if (speaking) { speaking = false; tts?.stop() }
+                    stopListening()
+                    status.text = "لکھ کر بھیجیں"
+                }
+            }
+        }
+        val send = Button(this).apply {
+            text = "بھیجیں"
+            textSize = 16f
+            setOnClickListener { sendTyped(typeBox.text.toString()) }
+        }
+        typeRow.addView(typeBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        typeRow.addView(send, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(typeRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
         root.addView(settings, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.setOnClickListener { onScreenTap() }
         status.setOnClickListener { onScreenTap() }
@@ -202,6 +251,7 @@ class MainActivity : Activity() {
 
     private fun onScreenTap() {
         if (!started || !ttsReady || ending) return
+        lastInputTyped = false
         if (speaking) {
             speaking = false
             afterSpeak = null
@@ -284,6 +334,7 @@ class MainActivity : Activity() {
     }
 
     private fun speak(text: String, then: (() -> Unit)?) {
+        confirmRow.visibility = if (pending != null) View.VISIBLE else View.GONE
         stopListening()
         speaking = true
         afterSpeak = then
@@ -304,6 +355,7 @@ class MainActivity : Activity() {
 
     private fun listen() {
         if (ending || speaking || busy || listening) return
+        if (lastInputTyped) { status.text = "لکھ کر بھیجیں، یا بولنے کے لیے سکرین کو چھوئیں"; return }
         if (cloudMode) { listenWithCloud(); return }
         if (popupMode) { listenWithPopup(); return }
         val rec = recognizer ?: return
@@ -549,7 +601,23 @@ class MainActivity : Activity() {
         }
     }
 
+    /** A message written in the box or a tap on yes / no: same brain, same confirmation rules. */
+    private fun sendTyped(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty() || busy || !ttsReady) return
+        lastInputTyped = true
+        typeBox.setText("")
+        try {
+            (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(typeBox.windowToken, 0)
+        } catch (e: Exception) { }
+        afterSpeak = null
+        if (speaking) { speaking = false; tts?.stop() }
+        stopListening()
+        askBrain("[HE TYPED] $text")
+    }
+
     private fun heard(list: List<String>) {
+        lastInputTyped = false
         silentCount = 0
         netErrors = 0
         errorStreak = 0
