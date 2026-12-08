@@ -2,6 +2,7 @@ package pk.hisab.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -12,6 +13,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
@@ -57,6 +59,15 @@ class MainActivity : Activity() {
     private var pending: JSONObject? = null
     private var secondAsked = false
 
+    // speech recognition: which service, what went wrong, and the Google pop-up fallback
+    private lateinit var debug: TextView
+    private var recService = "none"
+    private var allServices = ""
+    private var lastError = 0
+    private var errorStreak = 0
+    private var popupMode = false
+    private val watchdog = Runnable { onListenTimeout() }
+
     // ---------------- lifecycle ----------------
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -101,12 +112,26 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        // setup screen, permission question or Google's listening pop-up is on top: keep going
+        if (keepAlive || isChangingConfigurations) return
         tts?.stop()
         speaking = false
         afterSpeak = null
         stopListening()
         // every "Hey Google, open Hisab" starts fresh with the greeting
-        if (!keepAlive && !isChangingConfigurations) finish()
+        finish()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_SPEECH) return
+        keepAlive = false
+        if (!listening) return
+        listening = false
+        ui.removeCallbacks(watchdog)
+        val list: List<String> = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS) ?: emptyList()
+        if (resultCode == RESULT_OK && list.isNotEmpty() && list[0].isNotBlank()) heard(list) else onNothingHeard()
     }
 
     override fun onDestroy() {
@@ -153,8 +178,16 @@ class MainActivity : Activity() {
                 true
             }
         }
+        // small technical line for the family when testing; Ashfaq never needs it
+        debug = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#7FA08C"))
+            gravity = Gravity.CENTER
+            textDirection = View.TEXT_DIRECTION_LTR
+        }
         root.addView(title, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(debug, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(settings, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.setOnClickListener { onScreenTap() }
         status.setOnClickListener { onScreenTap() }
@@ -179,9 +212,21 @@ class MainActivity : Activity() {
 
     private fun initVoice() {
         status.text = "تیار ہو رہا ہوں..."
-        if (SpeechRecognizer.isRecognitionAvailable(this)) {
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(listener) }
+        // Prefer Google's recogniser: the phone maker's one (e.g. Xiaomi's) may not know Urdu
+        val comp = pickRecognizer()
+        try {
+            recognizer = when {
+                comp != null -> SpeechRecognizer.createSpeechRecognizer(this, comp)
+                SpeechRecognizer.isRecognitionAvailable(this) -> SpeechRecognizer.createSpeechRecognizer(this)
+                else -> null
+            }?.also { it.setRecognitionListener(listener) }
+            recService = comp?.packageName ?: if (recognizer != null) "default" else "none"
+        } catch (e: Exception) {
+            recognizer = null
+            recService = "none"
         }
+        if (recognizer == null && hasPopupRecognizer()) popupMode = true
+        showDebug()
         // Use Google's voice even when the phone maker's engine (e.g. Xiaomi) is the default, because it has Urdu
         tts = if (hasGoogleTts()) TextToSpeech(this, { st -> onTtsInit(st) }, GOOGLE_TTS)
               else TextToSpeech(this) { st -> onTtsInit(st) }
@@ -193,6 +238,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val GOOGLE_TTS = "com.google.android.tts"
+        const val REQ_SPEECH = 7
     }
 
     private fun onTtsInit(st: Int) {
@@ -219,7 +265,7 @@ class MainActivity : Activity() {
             override fun onError(utteranceId: String?) { ui.post { onSpeechDone() } }
         })
         ttsReady = true
-        if (recognizer == null) {
+        if (recognizer == null && !popupMode) {
             speak("اس فون پر آواز سننے کی سہولت نہیں ملی۔ گوگل ایپ انسٹال کریں۔", null)
             return
         }
@@ -246,9 +292,84 @@ class MainActivity : Activity() {
     // ---------------- voice in ----------------
 
     private fun listen() {
-        if (ending || speaking || busy) return
+        if (ending || speaking || busy || listening) return
+        if (popupMode) { listenWithPopup(); return }
         val rec = recognizer ?: return
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        listening = true
+        status.text = "سن رہا ہوں..."
+        ui.removeCallbacks(watchdog)
+        ui.postDelayed(watchdog, 12_000) // some phones never answer: don't hang forever
+        try {
+            rec.startListening(recognizeIntent())
+        } catch (e: Exception) {
+            listening = false
+            ui.removeCallbacks(watchdog)
+            onRecognizerProblem(-2)
+        }
+    }
+
+    /** Google's own listening window, used when the background recogniser doesn't work on this phone. */
+    private fun listenWithPopup() {
+        listening = true
+        keepAlive = true
+        status.text = "سن رہا ہوں..."
+        try {
+            startActivityForResult(recognizeIntent(), REQ_SPEECH)
+        } catch (e: Exception) {
+            listening = false
+            keepAlive = false
+            popupMode = false
+            speak("اس فون پر آواز سننے کی سہولت نہیں ملی۔ گوگل ایپ انسٹال کریں۔", null)
+        }
+    }
+
+    private fun onListenTimeout() {
+        if (!listening || popupMode) return
+        listening = false
+        try { recognizer?.cancel() } catch (e: Exception) { }
+        onRecognizerProblem(-1)
+    }
+
+    /** Anything other than "heard nothing": after two in a row, switch to Google's pop-up. */
+    private fun onRecognizerProblem(code: Int) {
+        lastError = code
+        errorStreak++
+        showDebug()
+        if (errorStreak >= 2 && !popupMode && hasPopupRecognizer()) {
+            popupMode = true
+            errorStreak = 0
+            showDebug()
+            ui.postDelayed({ listen() }, 300)
+        } else if (errorStreak >= 6) {
+            speak("آواز سننے میں مسئلہ ہو رہا ہے۔ گوگل ایپ اپ ڈیٹ کریں، پھر حساب دوبارہ کھولیں۔", null)
+        } else {
+            ui.postDelayed({ listen() }, 800)
+        }
+    }
+
+    private fun pickRecognizer(): ComponentName? {
+        val found = try {
+            packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+                .mapNotNull { it.serviceInfo }
+                .map { ComponentName(it.packageName, it.name) }
+        } catch (e: Exception) { emptyList() }
+        allServices = found.joinToString(",") { it.packageName.substringAfterLast('.') }
+        return found.firstOrNull { it.packageName == "com.google.android.googlequicksearchbox" }
+            ?: found.firstOrNull { it.packageName == GOOGLE_TTS }
+            ?: found.firstOrNull()
+    }
+
+    private fun hasPopupRecognizer(): Boolean = try {
+        packageManager.queryIntentActivities(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH), 0).isNotEmpty()
+    } catch (e: Exception) { false }
+
+    private fun showDebug() {
+        val mode = if (popupMode) "popup" else "bg"
+        debug.text = "mic: $recService ($mode) | all: $allServices | err: $lastError"
+    }
+
+    private fun recognizeIntent(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ur-PK")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ur-PK")
@@ -258,27 +379,27 @@ class MainActivity : Activity() {
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "بولیں")
         }
-        listening = true
-        status.text = "سن رہا ہوں..."
-        try {
-            rec.startListening(intent)
-        } catch (e: Exception) {
-            listening = false
-            ui.postDelayed({ listen() }, 1000)
-        }
-    }
 
     private fun stopListening() {
+        ui.removeCallbacks(watchdog)
         if (listening) {
             listening = false
-            try { recognizer?.cancel() } catch (e: Exception) { }
+            if (popupMode) {
+                try { finishActivity(REQ_SPEECH) } catch (e: Exception) { }
+                keepAlive = false
+            } else {
+                try { recognizer?.cancel() } catch (e: Exception) { }
+            }
         }
     }
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
-        override fun onBeginningOfSpeech() {}
+        override fun onBeginningOfSpeech() { // he started talking: give him time to finish
+            if (listening && !popupMode) { ui.removeCallbacks(watchdog); ui.postDelayed(watchdog, 30_000) }
+        }
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {}
@@ -286,28 +407,38 @@ class MainActivity : Activity() {
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onError(error: Int) {
-            if (!listening) return
+            if (!listening || popupMode) return
             listening = false
+            ui.removeCallbacks(watchdog)
             when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> onNothingHeard()
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_SERVER -> {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    errorStreak = 0
+                    onNothingHeard()
+                }
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
                     netErrors++
+                    lastError = error
+                    showDebug()
                     if (netErrors >= 3) speak("انٹرنیٹ نہیں مل رہا۔ انٹرنیٹ آنے پر سکرین کو چھو کر دوبارہ بولیں۔", null)
                     else ui.postDelayed({ listen() }, 1500)
                 }
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> status.text = "حساب کو مائیک کی اجازت چاہیے۔"
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                    lastError = error
+                    showDebug()
+                    status.text = "حساب کو مائیک کی اجازت چاہیے۔"
+                }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                     try { recognizer?.cancel() } catch (e: Exception) { }
-                    ui.postDelayed({ listen() }, 1000)
+                    onRecognizerProblem(error)
                 }
-                12, 13 -> speak("اس فون پر اردو سننے کی سہولت ابھی دستیاب نہیں۔", null) // language not supported / unavailable
-                else -> ui.postDelayed({ listen() }, 800)
+                else -> onRecognizerProblem(error) // includes 12/13: Urdu not available in this recogniser
             }
         }
 
         override fun onResults(results: Bundle?) {
-            if (!listening) return
+            if (!listening || popupMode) return
             listening = false
+            ui.removeCallbacks(watchdog)
             val list: List<String> = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: emptyList()
             if (list.isEmpty() || list[0].isBlank()) onNothingHeard() else heard(list)
         }
@@ -328,6 +459,7 @@ class MainActivity : Activity() {
     private fun heard(list: List<String>) {
         silentCount = 0
         netErrors = 0
+        errorStreak = 0
         try { tone?.startTone(ToneGenerator.TONE_PROP_ACK, 150) } catch (e: Exception) { }
         val best = list[0].trim()
         val others = list.drop(1).map { it.trim() }.filter { it.isNotEmpty() && it != best }
